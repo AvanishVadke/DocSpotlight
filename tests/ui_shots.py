@@ -20,8 +20,8 @@ def shot(name):
     ImageGrab.grab(bbox=(x, y, x + w, y + h)).save(os.path.join(OUT, name))
 app.geometry("980x760+0+0")
 pump(0.8); shot("1_welcome.png")
-pump(4)
-for q, name in [("payment before registration", "2_search.png"), ("agrement", "3_typo.png"), ("find the letter where the builder refused possession", "4_natural.png"), ("zzzzqq", "5_none.png")]:
+pump(16)
+for q, name in [("payment before registration", "2_search.png"), ("sub registrar haveli", "3_typo.png"), ("find the letter where the builder refused possession", "4_natural.png"), ("zzzzqq", "5_none.png")]:
     app.var.set(q); pump(1.2); shot(name)
 app.destroy()
 print("done")

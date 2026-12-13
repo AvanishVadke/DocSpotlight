@@ -1,5 +1,6 @@
 """The window. One big search box; results appear as you type."""
 from __future__ import annotations
+import importlib.util
 import json
 import os
 import queue
@@ -58,15 +59,18 @@ class Config:
     def __init__(self, data_dir):
         self.file = os.path.join(data_dir, "config.json")
         self.roots = paths.default_roots()
+        self.ocr_images = False
         try:
             with open(self.file, encoding="utf-8") as f:
-                self.roots = json.load(f).get("roots") or self.roots
+                d = json.load(f)
+            self.roots = d.get("roots") or self.roots
+            self.ocr_images = bool(d.get("ocr_images", False))
         except (OSError, ValueError):
             pass
 
     def save(self):
         with open(self.file, "w", encoding="utf-8") as f:
-            json.dump({"roots": self.roots}, f)
+            json.dump({"roots": self.roots, "ocr_images": self.ocr_images}, f)
 
 
 class App(tk.Tk):
@@ -98,7 +102,9 @@ class App(tk.Tk):
         self._last_query = ""
         self.ftype = tk.StringVar(value="All")
 
+        self._set_icon()
         self._build()
+        self._check_libs()
         self._show_welcome()
         self.after(40, self._poll)
         self.after(300, self._update_status)
@@ -106,6 +112,27 @@ class App(tk.Tk):
         self.after(45 * 60 * 1000, self._periodic)
         self.protocol("WM_DELETE_WINDOW", self._close)
         self.entry.focus_set()
+
+    def _set_icon(self):
+        base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        try:
+            if IS_WIN:
+                self.iconbitmap(os.path.join(base, "assets", "icon.ico"))
+            self._icon64 = tk.PhotoImage(file=os.path.join(base, "assets", "icon_64.png"))
+            self.iconphoto(True, self._icon64)
+            self._logo36 = tk.PhotoImage(file=os.path.join(base, "assets", "icon_36.png"))
+        except Exception:
+            self._logo36 = None
+
+    def _check_libs(self):
+        if getattr(sys, "frozen", False):
+            return
+        missing = [m for m in ("pymupdf", "openpyxl") if importlib.util.find_spec(m) is None]
+        if missing:
+            tk.Label(self, text="Some parts are not installed (" + ", ".join(missing) + "), so PDF or Excel files can't be read.\n"
+                     "Close this window, connect to the internet and run run.bat again.",
+                     bg="#fde8e8", fg="#9b1c1c", font=self.f_small, justify="left", anchor="w", padx=14, pady=8
+                     ).pack(fill="x", padx=28, pady=(10, 0), before=self.mid)
 
     # ------------------------------------------------------------------ layout
     def _build(self):
@@ -118,8 +145,12 @@ class App(tk.Tk):
 
         top = tk.Frame(self, bg=BG)
         top.pack(fill="x", padx=28, pady=(24, 0))
-        tk.Label(top, text="Find a document", font=tkfont.Font(family=self.f_body.actual()["family"], size=11),
-                 fg=MUTED, bg=BG).pack(anchor="w")
+        head = tk.Frame(top, bg=BG)
+        head.pack(fill="x")
+        if getattr(self, "_logo36", None):
+            tk.Label(head, image=self._logo36, bg=BG).pack(side="left", padx=(0, 10))
+        tk.Label(head, text="Document Spotlight", font=self.f_title, fg=FG, bg=BG).pack(side="left")
+        tk.Label(head, text="Find a document", font=self.f_small, fg=MUTED, bg=BG).pack(side="left", padx=14, pady=(3, 0))
 
         box = tk.Frame(top, bg=BG, highlightthickness=2, highlightbackground=BORDER, highlightcolor=ACCENT)
         box.pack(fill="x", pady=(6, 0))
@@ -156,7 +187,7 @@ class App(tk.Tk):
         self.progress = ttk.Progressbar(bottom, length=160, mode="determinate")
         self.progress.pack(side="right", padx=8)
 
-        mid = tk.Frame(self, bg=BG)
+        self.mid = mid = tk.Frame(self, bg=BG)
         mid.pack(fill="both", expand=True, padx=(28, 12), pady=(14, 0))
         self.text = tk.Text(mid, wrap="word", bd=0, highlightthickness=0, bg=BG, fg=FG, font=self.f_body,
                             cursor="arrow", padx=2, pady=4, spacing1=0, spacing3=0, takefocus=0, tabs=("66",))
@@ -169,7 +200,7 @@ class App(tk.Tk):
         t.tag_configure("title", font=self.f_title, foreground=ACCENT, lmargin2=66)
         t.tag_configure("meta", font=self.f_small, foreground=MUTED, spacing1=2, lmargin1=66, lmargin2=66)
         t.tag_configure("snip", font=self.f_body, foreground="#33383f", lmargin1=66, lmargin2=66, spacing1=4)
-        t.tag_configure("hl", font=self.f_hl, background=HL_BG, foreground="#000000")
+        t.tag_configure("hl", font=self.f_hl, foreground="#b45309", underline=True)
         t.tag_configure("note", font=self.f_small, foreground=FAINT, lmargin1=66, lmargin2=66, spacing1=2)
         t.tag_configure("link", font=self.f_small, foreground=ACCENT)
         t.tag_configure("head", font=self.f_small, foreground=MUTED, spacing3=6)
@@ -303,6 +334,8 @@ class App(tk.Tk):
             t.insert("end", "\n")
             if r.snippet:
                 self._insert_snippet(r.snippet)
+                if r.ocr:
+                    t.insert("end", "Read from a scan \u2013 check the original for exact names and numbers\n", "note")
                 if r.partial:
                     t.insert("end", "Matches only some of your words\n", "note")
             t.insert("end", "\n", "gap")
@@ -370,7 +403,7 @@ class App(tk.Tk):
 
     # ------------------------------------------------------------------ background work + status
     def _start_index(self):
-        self.engine.start_indexing(self.cfg.roots)
+        self.engine.start_indexing(self.cfg.roots, self.cfg.ocr_images)
 
     def _periodic(self):
         if not self.engine.running:
@@ -384,6 +417,10 @@ class App(tk.Tk):
         if s["running"] and s["phase"] == "looking" and content_total == 0:
             self.status.config(text=f"Looking through your computer… {s['found']:,} files so far")
             self._bar(None)
+        elif s["running"] and s["phase"] == "ocr" and s["ocr_waiting"] > 0:
+            done, todo = s["ocr_done"], s["ocr_waiting"]
+            self.status.config(text=f"Reading scanned documents\u2026 {todo:,} to go  (you can search already)")
+            self._bar(done / max(1, done + todo) * 100)
         elif s["running"] and s["waiting"] > 0:
             self.status.config(text=f"Getting your documents ready… {readable:,} of {content_total:,}  (you can search already)")
             self._bar(readable / max(1, content_total) * 100)
@@ -414,7 +451,7 @@ class App(tk.Tk):
         win = tk.Toplevel(self)
         win.title("Settings")
         win.configure(bg=BG)
-        win.geometry("620x460")
+        win.geometry("620x560")
         win.transient(self)
         tk.Label(win, text="Folders I look in", font=self.f_title, bg=BG, fg=FG).pack(anchor="w", padx=20, pady=(18, 2))
         tk.Label(win, text="Everything inside these folders is searched. System folders (Windows, Program Files) are skipped.",
@@ -439,16 +476,24 @@ class App(tk.Tk):
         ttk.Button(row, text="Remove", command=remove).pack(side="left", padx=8)
 
         s = self.engine.stats()
+        img_var = tk.BooleanVar(value=self.cfg.ocr_images)
+        cb = tk.Checkbutton(win, text="Also read text inside pictures (JPG/PNG) in Documents, Desktop and Downloads \u2013 slower",
+                            variable=img_var, bg=BG, font=self.f_small, anchor="w", justify="left", wraplength=570,
+                            state="normal" if s["ocr_available"] else "disabled")
+        cb.pack(anchor="w", padx=16, pady=(12, 0))
+        if not s["ocr_available"]:
+            tk.Label(win, text="Reading scanned documents is not installed on this PC (run run.bat again with internet).",
+                     font=self.f_small, bg=BG, fg="#9b1c1c").pack(anchor="w", padx=20)
         info = (f"{s['total']:,} files known · {s['searchable']:,} searchable by content · "
                 f"{s['name_only']:,} older Word/Excel/picture files (found by name only) · "
-                f"{s['scanned_pdfs']:,} scanned PDFs (found by name only)")
+                f"{s['ocr_done']:,} scanned documents read with OCR \u00b7 {s['scanned_pdfs']:,} scanned PDFs not read yet (found by name only)")
         tk.Label(win, text=info, font=self.f_small, bg=BG, fg=MUTED, wraplength=570, justify="left").pack(anchor="w", padx=20, pady=14)
         tk.Label(win, text=f"Index stored in {self.engine.data_dir}\nVersion {__version__} · nothing ever leaves this computer",
                  font=self.f_small, bg=BG, fg=FAINT, justify="left").pack(anchor="w", padx=20)
 
         def save():
             roots = list(lb.get(0, "end")) or paths.default_roots()
-            self.cfg.roots = roots; self.cfg.save()
+            self.cfg.roots = roots; self.cfg.ocr_images = img_var.get(); self.cfg.save()
             self.engine.stop(3)
             self._start_index()
             win.destroy()

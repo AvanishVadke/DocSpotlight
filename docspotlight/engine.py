@@ -10,11 +10,13 @@ from concurrent.futures import ProcessPoolExecutor, wait, FIRST_COMPLETED
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 
-from . import db, paths, query
+import multiprocessing
+from . import db, ocr, paths, query
 from .extract import extract_file
 
 HL_START, HL_END = "\x02", "\x03"
 CONTENT_TIMEOUT = 240  # seconds before a stuck file is given up on
+OCR_TIMEOUT = 900      # seconds allowed for OCR of one file
 
 
 @dataclass
@@ -30,6 +32,7 @@ class Result:
     name_match: bool = False      # every search word is in the file name
     path_match: bool = False      # ...or in its folder path
     partial: bool = False         # matched only some of the words
+    ocr: bool = False             # text came from OCR of a scan (may contain misreads)
 
 
 @dataclass
@@ -60,6 +63,9 @@ class Engine:
         self.found = 0               # files seen in current walk
         self.last_error = ""
         self._local = threading.local()
+        self.ocr_enabled = ocr.available()
+        self.ocr_images = False
+        self._ocr_proc = None
 
     # ------------------------------------------------------------- connections
     def _conn(self):
@@ -73,10 +79,11 @@ class Engine:
     def running(self) -> bool:
         return any(t.is_alive() for t in self._threads)
 
-    def start_indexing(self, roots: list[str] | None = None) -> bool:
+    def start_indexing(self, roots: list[str] | None = None, ocr_images: bool = False) -> bool:
         if self.running:
             return False
         roots = roots or paths.default_roots()
+        self.ocr_images = bool(ocr_images) and self.ocr_enabled
         self._cancel.clear()
         self._names_done.clear()
         self.found = 0
@@ -89,6 +96,7 @@ class Engine:
 
     def stop(self, wait_s: float = 5.0):
         self._cancel.set()
+        self._kill_ocr()
         for t in self._threads:
             t.join(timeout=wait_s)
 
@@ -132,6 +140,9 @@ class Engine:
                 conn.execute("COMMIT")
                 batch_new.clear(); batch_changed.clear()
 
+            if self.ocr_images:
+                conn.execute("UPDATE files SET content_state=6 WHERE content_state=3 AND priority=0 AND ext IN (%s)"
+                             % ",".join("?" * len(paths.IMAGE_EXT)), sorted(paths.IMAGE_EXT))
             ordered = paths.priority_dirs() + [os.path.expanduser("~")] + list(roots)
             for root in ordered:
                 if self._cancel.is_set():
@@ -142,7 +153,12 @@ class Engine:
                     seen.add(path)
                     self.found += 1
                     ext = os.path.splitext(path)[1].lower()
-                    state = db.WAITING if ext in paths.CONTENT_EXT else db.NAME_ONLY
+                    if ext in paths.CONTENT_EXT:
+                        state = db.WAITING
+                    elif ext in paths.IMAGE_EXT and self.ocr_images and priority(path) == 0:
+                        state = db.NEEDS_OCR
+                    else:
+                        state = db.NAME_ONLY
                     old = known.get(path)
                     if old is None:
                         batch_new.append((path, os.path.basename(path), os.path.dirname(path), ext,
@@ -173,6 +189,7 @@ class Engine:
             if self._cancel.is_set():
                 return
             d = stack.pop()
+            is_root = d == root
             key = os.path.normcase(os.path.abspath(d))
             if key in walked:
                 continue
@@ -184,7 +201,11 @@ class Engine:
                 continue
             subdirs = []
             with it:
-                for e in it:
+                entries = list(it)
+            if not is_root and {e.name.lower() for e in entries} & paths.PROJECT_MARKERS:
+                continue  # a software project, not documents
+            if True:
+                for e in entries:
                     try:
                         name = e.name
                         low = name.lower()
@@ -222,6 +243,8 @@ class Engine:
                     continue
                 if finished:
                     break
+            if not self._cancel.is_set() and self.ocr_enabled:
+                self._ocr_all(conn)
         finally:
             conn.close()
             if not self._cancel.is_set():
@@ -237,7 +260,8 @@ class Engine:
         return rows
 
     def _save(self, conn, fid, status, pages):
-        state = {"ok": db.DONE, "scanned": db.NO_TEXT, "empty": db.NO_TEXT, "error": db.FAILED}[status]
+        state = {"ok": db.DONE, "scanned": db.NEEDS_OCR if self.ocr_enabled else db.NO_TEXT,
+                 "empty": db.NO_TEXT, "error": db.FAILED}[status]
         conn.execute("BEGIN")
         conn.execute("DELETE FROM pages WHERE file_id=?", (fid,))
         if pages:
@@ -293,16 +317,90 @@ class Engine:
                     conn.execute("UPDATE files SET content_state=0 WHERE content_state=4")
                     pool.shutdown(wait=False, cancel_futures=True)
 
+    # -- phase C: OCR for scans (slow, one file at a time, runs last)
+    def _kill_ocr(self):
+        p, self._ocr_proc = self._ocr_proc, None
+        if p is not None:
+            try:
+                p[0].terminate()
+            except Exception:
+                pass
+
+    def _start_ocr_proc(self):
+        recv, send = multiprocessing.Pipe(duplex=True)
+        proc = multiprocessing.Process(target=ocr.worker_main, args=(send,), daemon=True)
+        proc.start()
+        send.close()
+        self._ocr_proc = (proc, recv)
+        return self._ocr_proc
+
+    def _ocr_one(self, path: str):
+        """-> (status, pages) or None if cancelled."""
+        proc, conn = self._ocr_proc or self._start_ocr_proc()
+        try:
+            conn.send(path)
+        except (OSError, ValueError):
+            self._kill_ocr()
+            return "error", []
+        t0 = time.time()
+        while not self._cancel.is_set():
+            if conn.poll(0.5):
+                try:
+                    return conn.recv()
+                except (EOFError, OSError):
+                    break
+            if not proc.is_alive() or time.time() - t0 > OCR_TIMEOUT:
+                break
+        if self._cancel.is_set():
+            return None
+        self._kill_ocr()
+        return "error", []
+
+    def _ocr_all(self, conn):
+        try:
+            while not self._cancel.is_set():
+                rows = conn.execute(
+                    "SELECT id,path FROM files WHERE content_state=6 ORDER BY priority, mtime DESC LIMIT 20").fetchall()
+                if not rows:
+                    return
+                for fid, path in rows:
+                    if self._cancel.is_set():
+                        return
+                    self.phase = "ocr"
+                    if not os.path.exists(path):
+                        conn.execute("UPDATE files SET content_state=5 WHERE id=?", (fid,))
+                        continue
+                    conn.execute("UPDATE files SET content_state=7 WHERE id=?", (fid,))
+                    res = self._ocr_one(path)
+                    if res is None:
+                        conn.execute("UPDATE files SET content_state=6 WHERE id=?", (fid,))
+                        return
+                    status, pages = res
+                    conn.execute("BEGIN")
+                    conn.execute("DELETE FROM pages WHERE file_id=?", (fid,))
+                    if pages:
+                        conn.executemany("INSERT INTO pages(file_id,page,text) VALUES (?,?,?)",
+                                         [(fid, pg, t) for pg, t in pages])
+                    state = {"ok": db.DONE_OCR, "empty": db.NO_TEXT, "error": db.FAILED}[status]
+                    conn.execute("UPDATE files SET content_state=? WHERE id=?", (state, fid))
+                    conn.execute("COMMIT")
+        finally:
+            self._kill_ocr()
+
     # ------------------------------------------------------------- stats
     def stats(self) -> dict:
         c = self._conn()
         rows = dict(c.execute("SELECT content_state, COUNT(*) FROM files GROUP BY content_state").fetchall())
         total = sum(rows.values())
-        scanned_pdfs = c.execute("SELECT COUNT(*) FROM files WHERE content_state=2 AND ext='.pdf'").fetchone()[0]
+        scanned_pdfs = c.execute(
+            "SELECT COUNT(*) FROM files WHERE content_state IN (2,6,7) AND ext='.pdf'").fetchone()[0]
         return {
             "total": total,
             "waiting": rows.get(db.WAITING, 0) + rows.get(db.BUSY, 0),
-            "searchable": rows.get(db.DONE, 0),
+            "searchable": rows.get(db.DONE, 0) + rows.get(db.DONE_OCR, 0),
+            "ocr_done": rows.get(db.DONE_OCR, 0),
+            "ocr_waiting": rows.get(db.NEEDS_OCR, 0) + rows.get(db.OCR_BUSY, 0),
+            "ocr_available": self.ocr_enabled,
             "no_text": rows.get(db.NO_TEXT, 0),
             "scanned_pdfs": scanned_pdfs,
             "name_only": rows.get(db.NAME_ONLY, 0),
@@ -363,9 +461,9 @@ class Engine:
         recent: list[Result] = []
         if not words and parsed.date_label:
             rows = c.execute(
-                f"SELECT f.id,f.path,f.name,f.folder,f.ext,f.size,f.mtime FROM files f WHERE 1=1 {fsql} "
+                f"SELECT f.id,f.path,f.name,f.folder,f.ext,f.size,f.mtime,f.content_state FROM files f WHERE 1=1 {fsql} "
                 "ORDER BY f.mtime DESC LIMIT ?", fargs + [limit]).fetchall()
-            return [Result(r[1], r[2], r[3], r[4], r[5], r[6]) for r in rows]
+            return [Result(r[1], r[2], r[3], r[4], r[5], r[6], ocr=r[7] == db.DONE_OCR) for r in rows]
 
         ids = set(content) | set(name_hits)
         info = self._file_info(c, ids - set(name_hits))
@@ -407,12 +505,12 @@ class Engine:
         for w in short:
             where.append("(f.name LIKE ? OR f.folder LIKE ?)")
             args += [f"%{w}%", f"%{w}%"]
-        sql = ("SELECT f.id,f.path,f.name,f.folder,f.ext,f.size,f.mtime FROM files f WHERE " + " AND ".join(where)
+        sql = ("SELECT f.id,f.path,f.name,f.folder,f.ext,f.size,f.mtime,f.content_state FROM files f WHERE " + " AND ".join(where)
                + fsql + " ORDER BY f.mtime DESC LIMIT 300")
         out = {}
-        for fid, path, name, folder, ext, size, mtime in c.execute(sql, args + fargs):
+        for fid, path, name, folder, ext, size, mtime, cs in c.execute(sql, args + fargs):
             lname, lpath = name.lower(), (folder + os.sep + name).lower()
-            r = Result(path, name, folder, ext, size, mtime)
+            r = Result(path, name, folder, ext, size, mtime, ocr=cs == db.DONE_OCR)
             r.name_match = all(w in lname for w in words)
             r.path_match = all(w in lpath for w in words)
             out[fid] = r
@@ -434,9 +532,9 @@ class Engine:
         ids = list(ids)
         for i in range(0, len(ids), 500):
             part = ids[i:i + 500]
-            q = "SELECT id,path,name,folder,ext,size,mtime FROM files WHERE id IN (%s)" % ",".join("?" * len(part))
-            for fid, path, name, folder, ext, size, mtime in c.execute(q, part):
-                out[fid] = Result(path, name, folder, ext, size, mtime)
+            q = "SELECT id,path,name,folder,ext,size,mtime,content_state FROM files WHERE id IN (%s)" % ",".join("?" * len(part))
+            for fid, path, name, folder, ext, size, mtime, cs in c.execute(q, part):
+                out[fid] = Result(path, name, folder, ext, size, mtime, ocr=cs == db.DONE_OCR)
         return out
 
     def _fix_typos(self, parsed: query.Parsed) -> query.Parsed | None:

@@ -9,17 +9,20 @@ if __name__ == "__main__":
     home = os.path.join(tmp, "home"); data = os.path.join(tmp, "data")
     os.makedirs(home); os.makedirs(data)
     os.environ["HOME"] = home
+    os.environ["USERPROFILE"] = home
     make_samples.build(home)
     e = Engine(data)
 
-    def index():
-        e.start_indexing([home])
+    def index(**kw):
+        e.start_indexing([home], **kw)
         t0 = time.time()
         while e.running and time.time() - t0 < 120:
             time.sleep(0.2)
         return time.time() - t0
 
     took = index()
+    import docspotlight.ocr as _ocr
+    HAVE_OCR = _ocr.available()
     st = e.stats(); print("indexed in %.1fs" % took, st)
     assert st["running"] is False
     ok = 0
@@ -52,10 +55,23 @@ if __name__ == "__main__":
     n, _ = names("agreement", ftype="Word"); check("type filter excludes pdf", "Property_Agreement_2022.pdf" not in n, n)
     n, _ = names("old_report"); check("legacy .doc found by name", n == ["old_report.doc"], n)
     n, _ = names("scanned deed"); check("scanned pdf findable by name", "Scanned_Sale_Deed.pdf" in n, n)
-    check("scanned pdf counted", st["scanned_pdfs"] == 1, st["scanned_pdfs"])
+    if HAVE_OCR:
+        n, r = names("sub registrar Haveli")
+        check("OCR makes scanned PDF searchable", "Scanned_Sale_Deed.pdf" in n, n)
+        check("OCR result is flagged", r.results and r.results[0].ocr, [x.ocr for x in r.results])
+        check("no scanned PDFs left waiting", st["scanned_pdfs"] == 0 and st["ocr_done"] >= 1, (st["scanned_pdfs"], st["ocr_done"]))
+        check("pictures are name-only by default", "photo_of_letter.png" not in names("electricity connection")[0])
+    else:
+        check("scanned pdf counted", st["scanned_pdfs"] == 1, st["scanned_pdfs"])
+    n, _ = names("projectclutterword"); check("software project folders skipped", not n, n)
     check("corrupt pdf counted as failed, no crash", st["failed"] == 1, st["failed"])
     n, r = names("notes last year"); check("date phrase parsed", r.date_label == "last year" and not n, (n, r.date_label))
     n, r = names("this month"); check("date-only lists recent files", len(n) > 3, n)
+
+    if HAVE_OCR:
+        index(ocr_images=True)
+        n, r = names("electricity connection transferred")
+        check("picture OCR when enabled", "photo_of_letter.png" in n, n)
 
     # incremental: modify, add, delete
     time.sleep(1.1)
