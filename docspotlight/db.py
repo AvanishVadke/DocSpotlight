@@ -3,11 +3,12 @@ from __future__ import annotations
 import os
 import sqlite3
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 # content_state: 0 waiting, 1 searchable, 2 no readable text (scanned/empty),
-#                3 name-only file type, 4 being read right now, 5 could not be read
-WAITING, DONE, NO_TEXT, NAME_ONLY, BUSY, FAILED = 0, 1, 2, 3, 4, 5
+#                3 name-only file type, 4 being read right now, 5 could not be read,
+#                6 scan waiting for OCR, 7 being OCR'd now, 8 searchable via OCR
+WAITING, DONE, NO_TEXT, NAME_ONLY, BUSY, FAILED, NEEDS_OCR, OCR_BUSY, DONE_OCR = 0, 1, 2, 3, 4, 5, 6, 7, 8
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS files(
@@ -72,9 +73,13 @@ def init(data_dir: str) -> None:
     conn = connect(data_dir)
     try:
         conn.executescript(SCHEMA)
+        old = conn.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < old < 2:  # v1 -> v2: scanned PDFs that had no text now get an OCR pass
+            conn.execute("UPDATE files SET content_state=6 WHERE content_state=2 AND ext='.pdf'")
         conn.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         # Anything left "being read" by a previous run that was closed mid-way goes back in the queue.
         conn.execute("UPDATE files SET content_state=0 WHERE content_state=4")
+        conn.execute("UPDATE files SET content_state=6 WHERE content_state=7")
     finally:
         conn.close()
 

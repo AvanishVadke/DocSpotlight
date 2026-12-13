@@ -46,8 +46,9 @@ SKIP_AT_DRIVE_ROOT = {
 }
 
 # Files that appear in the name index.
-CONTENT_EXT = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".txt", ".md", ".csv", ".rtf", ".odt", ".ods", ".odp"}
-NAME_ONLY_EXT = {".doc", ".xls", ".ppt", ".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+CONTENT_EXT = {".pdf", ".docx", ".pptx", ".xlsx", ".xlsm", ".txt", ".csv", ".rtf", ".odt", ".ods", ".odp"}
+IMAGE_EXT = {".jpg", ".jpeg", ".png", ".tif", ".tiff"}
+NAME_ONLY_EXT = {".doc", ".xls", ".ppt"} | IMAGE_EXT
 ALL_EXT = CONTENT_EXT | NAME_ONLY_EXT
 
 TYPE_FILTERS = {
@@ -56,6 +57,12 @@ TYPE_FILTERS = {
     "Word": {".doc", ".docx", ".odt", ".rtf"},
     "Excel": {".xls", ".xlsx", ".xlsm", ".ods", ".csv"},
     "Slides": {".ppt", ".pptx", ".odp"},
-    "Text": {".txt", ".md"},
+    "Text": {".txt"},
     "Pictures": {".jpg", ".jpeg", ".png", ".tif", ".tiff"},
+}
+
+# A folder containing any of these is a software project: its notes and READMEs are clutter, so skip it.
+PROJECT_MARKERS = {
+    "package.json", ".git", "pom.xml", "build.gradle", "pyproject.toml", "setup.py", "cargo.toml",
+    "go.mod", "composer.json", "pubspec.yaml", "gemfile", "requirements.txt", "manage.py",
 }

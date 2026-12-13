@@ -1,0 +1,48 @@
+name: Build Windows app
+
+# Builds DocumentSpotlight.exe in the cloud (no Python needed on the target PC).
+# Run it by hand: GitHub -> Actions -> "Build Windows app" -> Run workflow, then download the artifact.
+# Pushing a tag like v0.2.0 also attaches the zip to a GitHub Release.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt pyinstaller -r tests/requirements-dev.txt
+
+      - name: Engine self-test on Windows (informational)
+        continue-on-error: true
+        run: python tests/test_engine.py
+
+      - name: Build app folder
+        run: >
+          pyinstaller --noconfirm --onedir --windowed --name DocumentSpotlight
+          --icon assets/icon.ico --add-data "assets;assets"
+          --collect-all pymupdf --collect-all rapidocr_onnxruntime --collect-all onnxruntime
+          main.py
+
+      - name: Zip it
+        shell: pwsh
+        run: Compress-Archive -Path dist/DocumentSpotlight -DestinationPath DocumentSpotlight-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: DocumentSpotlight-windows
+          path: DocumentSpotlight-windows.zip
+
+      - name: Attach to release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: DocumentSpotlight-windows.zip
